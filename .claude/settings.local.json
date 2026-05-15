@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rtl_test -t)",
+      "Bash(pip3 list *)",
+      "Bash(chmod +x /home/fredrik/Projects/radio_scanner/scanner.py)",
+      "Bash(python3 -c \"import subprocess, signal, sys, time, threading, select, termios, tty; print\\('All imports OK'\\)\")",
+      "Bash(python3 *)"
+    ]
+  }
+}
