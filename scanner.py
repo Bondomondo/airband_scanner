@@ -5,6 +5,7 @@ VHF AM channelizer + ADS-B traffic display (via dump1090 SBS TCP)
 """
 
 import argparse
+import json
 import logging
 import socket
 import subprocess
@@ -40,7 +41,10 @@ SCAN_DWELL   = 1.5
 NOISE_FLOOR  = 200
 SIGNAL_FULL  = 6000
 PEAK_HOLD_S  = 2.0
-LOG_FILE     = "transmissions.log"
+LOG_FILE      = "transmissions.log"
+ADSB_LOG_FILE = "adsb_traffic.log"
+SDR_DEVICE    = 0
+SCAN_NORMALIZE = True   # normalize rtl_fm RMS against per-channel noise floor
 
 FFT_SIZE     = 2048
 DB_MIN       = 20.0
@@ -88,6 +92,7 @@ _ui_log_cb       = None
 
 _aircraft        = {}    # icao -> {callsign, altitude, speed, heading, lat, lon, vrate, last_seen}
 _adsb_lock       = threading.Lock()
+_adsb_log_lock   = threading.Lock()
 _adsb_connected  = False
 _adsb_ui_cb      = None
 
@@ -179,6 +184,14 @@ def _log_transmission(freq_mhz: float, label: str):
     logging.info(f"{freq_mhz:.3f} MHz  {label:<22}  Transmission detected")
     if _ui_log_cb:
         _ui_log_cb(freq_mhz, label)
+
+
+def _log_adsb_update(icao: str, fields: dict):
+    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "icao": icao}
+    record.update(fields)
+    with _adsb_log_lock:
+        with open(ADSB_LOG_FILE, "a") as f:
+            f.write(json.dumps(record) + "\n")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -292,6 +305,7 @@ def _adsb_reader():
                                     entry = _aircraft.setdefault(icao, {})
                                     entry.update(fields)
                                     entry["last_seen"] = now
+                                _log_adsb_update(icao, fields)
                                 if _adsb_ui_cb:
                                     _adsb_ui_cb()
                     except socket.timeout:
@@ -309,7 +323,7 @@ def _adsb_reader():
 # ── Audio pipeline ────────────────────────────────────────────────────────────
 
 def _sdr_cmd() -> list[str]:
-    cmd = ["rtl_sdr", "-f", str(CENTER_FREQ), "-s", str(CAPTURE_RATE)]
+    cmd = ["rtl_sdr", "-d", str(SDR_DEVICE), "-f", str(CENTER_FREQ), "-s", str(CAPTURE_RATE)]
     if GAIN > 0:
         cmd += ["-g", str(GAIN)]
     return cmd + ["-"]
@@ -317,7 +331,7 @@ def _sdr_cmd() -> list[str]:
 
 def _rtl_cmd(freq_mhz: float) -> list[str]:
     cmd = [
-        "rtl_fm", "-f", str(int(freq_mhz * 1e6)),
+        "rtl_fm", "-d", str(SDR_DEVICE), "-f", str(int(freq_mhz * 1e6)),
         "-M", "am", "-s", str(RTL_FM_RATE), "-r", str(AUDIO_RATE), "-l", "0",
     ]
     if GAIN >= 0:
@@ -458,8 +472,10 @@ def _audio_reader_channelizer(rtl, aplay, ev: threading.Event,
 
 def _audio_reader_rtlpm(rtl, aplay, ev: threading.Event, freqs_snap: list):
     global _rms, _peak, _peak_time
-    chunk = 4096
-    alpha = 0.4
+    chunk      = 4096
+    alpha      = 0.4
+    alpha_slow = 0.05   # slow EMA tracks the per-channel noise floor
+    noise_ema  = None   # reset on every _start() call (new thread)
 
     while not ev.is_set():
         try:
@@ -469,8 +485,21 @@ def _audio_reader_rtlpm(rtl, aplay, ev: threading.Event, freqs_snap: list):
         if not data:
             break
 
-        samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
-        rms     = float(np.sqrt(np.mean(samples ** 2)))
+        samples  = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+        rms_raw  = float(np.sqrt(np.mean(samples ** 2)))
+
+        if SCAN_NORMALIZE:
+            # Normalize against the per-channel noise floor so the existing
+            # NOISE_FLOOR threshold works regardless of gain or hardware noise level.
+            # On a quiet channel rms ≈ NOISE_FLOOR; a real transmission pushes it
+            # well above NOISE_FLOOR * 1.5.
+            if noise_ema is None:
+                noise_ema = max(rms_raw, 1.0)
+            else:
+                noise_ema = alpha_slow * rms_raw + (1 - alpha_slow) * noise_ema
+            rms = (rms_raw / noise_ema) * NOISE_FLOOR
+        else:
+            rms = rms_raw
 
         with lock:
             idx = current_idx
@@ -776,6 +805,37 @@ class EditFrequencyScreen(ModalScreen):
         self.dismiss((mhz, label_str or f"{mhz:.3f}"))
 
 
+# ── Help screen ──────────────────────────────────────────────────────────────
+
+class HelpScreen(ModalScreen):
+    SHORTCUTS = [
+        ("c",       "Toggle LIVE (channelizer) / SCAN mode"),
+        ("s",       "Toggle AUTO (follow loudest) / HOLD mode"),
+        ("n",       "Toggle scan noise normalization ON / OFF"),
+        ("Enter",   "Select highlighted channel, switch to HOLD"),
+        ("↑ / ↓",   "Navigate channel list"),
+        ("a",       "Add a new frequency"),
+        ("e",       "Edit selected frequency"),
+        ("d",       "Delete (press twice to confirm)"),
+        ("+ / -",   "Raise / lower RF gain by 3 dB"),
+        ("Tab",     "Switch between VHF Channels / ADS-B tabs"),
+        ("?",       "Show this help"),
+        ("q",       "Quit"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="help-dialog"):
+            yield Label("Keyboard Shortcuts", id="help-title")
+            for key, desc in self.SHORTCUTS:
+                with Horizontal(classes="help-row"):
+                    yield Label(key,  classes="help-key")
+                    yield Label(desc, classes="help-desc")
+            yield Label("Press any key to close", id="help-close")
+
+    def on_key(self, _event) -> None:
+        self.dismiss()
+
+
 # ── Main app ──────────────────────────────────────────────────────────────────
 
 APP_CSS = """
@@ -855,6 +915,40 @@ RichLog {
 Button {
     margin-right: 1;
 }
+HelpScreen {
+    align: center middle;
+}
+#help-dialog {
+    background: #1a1a3a;
+    border: solid #5555aa;
+    padding: 1 2;
+    width: 60;
+    height: auto;
+}
+#help-title {
+    text-style: bold;
+    color: ansi_bright_white;
+    content-align: center middle;
+    width: 100%;
+    margin-bottom: 1;
+}
+.help-row {
+    height: 1;
+}
+.help-key {
+    width: 12;
+    color: ansi_bright_cyan;
+    text-style: bold;
+}
+.help-desc {
+    color: white;
+}
+#help-close {
+    color: #888888;
+    content-align: center middle;
+    width: 100%;
+    margin-top: 1;
+}
 """
 
 
@@ -862,15 +956,16 @@ class ScannerApp(App):
     CSS = APP_CSS
 
     BINDINGS = [
-        Binding("c",     "toggle_mode",    "Mode"),
-        Binding("s",     "toggle_scan",    "Auto/Hold"),
-        Binding("a",     "add_freq",       "Add"),
-        Binding("e",     "edit_freq",      "Edit"),
-        Binding("d",     "delete_freq",    "Delete"),
-        Binding("plus",  "gain_up",        "Gain+"),
-        Binding("minus", "gain_down",      "Gain-"),
-        Binding("enter", "select_channel", "Select", show=False),
-        Binding("q",     "quit",           "Quit"),
+        Binding("c",             "toggle_mode",      "Mode"),
+        Binding("s",             "toggle_scan",      "Auto/Hold"),
+        Binding("n",             "toggle_normalize", "Normalize"),
+        Binding("a",             "add_freq",         "Add"),
+        Binding("e",             "edit_freq",        "Edit"),
+        Binding("d",             "delete_freq",      "Delete"),
+        Binding("plus",          "gain_up",          "Gain+"),
+        Binding("minus",         "gain_down",        "Gain-"),
+        Binding("question_mark", "show_help",        "Help"),
+        Binding("q",             "quit",             "Quit"),
     ]
 
     def __init__(self, freq_file: str = "frequencies.conf"):
@@ -891,7 +986,7 @@ class ScannerApp(App):
                     with Vertical(id="right"):
                         yield MeterWidget(id="meter")
                         yield RichLog(id="log-widget", highlight=False,
-                                      markup=False, max_lines=200)
+                                      markup=False, max_lines=500)
             with TabPane("ADS-B Traffic", id="tab-adsb"):
                 yield DataTable(id="aircraft-table", zebra_stripes=True)
         yield Label("", id="status-bar")
@@ -907,6 +1002,9 @@ class ScannerApp(App):
         ac_table.add_columns("ICAO", "Callsign", "Alt ft", "Spd kt",
                               "Hdg°", "Lat", "Lon", "V/S", "Seen")
         ac_table.cursor_type = "row"
+
+        log = self.query_one("#log-widget", RichLog)
+        log.border_title = "Transmission Log"
 
         _set_ui_callbacks(
             lambda spec, ch: self.post_message(SpectrumUpdate(spec, ch)),
@@ -1038,20 +1136,26 @@ class ScannerApp(App):
 
         with _adsb_lock:
             ac_count = len(_aircraft)
-        adsb_str = f"ADS-B: {'●' if _adsb_connected else '○'} {ac_count} ac"
+        adsb_str  = f"ADS-B: {'●' if _adsb_connected else '○'} {ac_count} ac"
+        norm_str  = "Norm:ON" if SCAN_NORMALIZE else "Norm:OFF"
 
         self.query_one("#header-bar", Label).update(
             f"  ATC Scanner  │  {mode_str}/{scan_str}  │  "
             f"Gain: {GAIN} dB  │  Center: {cf_str}  │  "
-            f"Live: {len(_in_window_idxs)} ch  │  {adsb_str}"
+            f"Live: {len(_in_window_idxs)} ch  │  {norm_str}  │  {adsb_str}"
         )
 
     def _update_status(self, msg: str = ""):
         sb = self.query_one("#status-bar", Label)
-        sb.update(msg if msg else
-                  "  [c] Mode  [s] Auto/Hold  [a] Add  [e] Edit  [d] Delete  "
-                  "[+/-] Gain  [Enter] Select  [q] Quit  │  "
-                  "Tab 1: VHF  Tab 2: ADS-B")
+        if msg:
+            sb.update(msg)
+        else:
+            k = "bold bright_cyan"
+            sb.update(
+                f"  [{k}]c[/] Mode  [{k}]s[/] Auto/Hold  [{k}]n[/] Normalize  "
+                f"[{k}]a[/] Add  [{k}]e[/] Edit  [{k}]d[/] Delete  "
+                f"[{k}]+/-[/] Gain  [{k}]?[/] Help  [{k}]q[/] Quit"
+            )
 
     # ── Message handlers ──────────────────────────────────────────────────────
 
@@ -1079,7 +1183,9 @@ class ScannerApp(App):
     def on_log_entry(self, msg: LogEntry):
         log = self.query_one("#log-widget", RichLog)
         t = Text()
-        t.append(time.strftime("%H:%M:%S"), style="dim")
+        t.append(time.strftime("%Y-%m-%d"), style="dim")
+        t.append("  ")
+        t.append(time.strftime("%H:%M:%S"), style="bright_white")
         t.append(f"  {msg.freq_mhz:.3f} MHz  ", style="bright_cyan")
         t.append(msg.label, style="white")
         log.write(t)
@@ -1120,16 +1226,35 @@ class ScannerApp(App):
         _start()
         self.notify(f"Gain → {GAIN} dB")
 
+    def action_toggle_normalize(self):
+        global SCAN_NORMALIZE
+        SCAN_NORMALIZE = not SCAN_NORMALIZE
+        self._update_header()
+        self.notify(f"Scan normalize: {'ON' if SCAN_NORMALIZE else 'OFF'}")
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected):
+        if event.data_table.id == "channel-table":
+            self._select_channel(event.cursor_row)
+
     def action_select_channel(self):
-        global current_idx, scan_mode
         table = self.query_one("#channel-table", DataTable)
-        row   = table.cursor_row
+        self._select_channel(table.cursor_row)
+
+    def _select_channel(self, row: int):
+        global current_idx, scan_mode
         with lock:
-            if 0 <= row < len(FREQUENCIES):
-                current_idx = row
-                scan_mode   = False
+            if not (0 <= row < len(FREQUENCIES)):
+                return
+            current_idx = row
+            scan_mode   = False
+            ch_mode     = channelizer_mode
         self._populate_table()
         self._update_header()
+        if not ch_mode:
+            _start()
+
+    def action_show_help(self):
+        self.push_screen(HelpScreen())
 
     def action_add_freq(self):
         self._cancel_delete()
@@ -1180,7 +1305,7 @@ class ScannerApp(App):
         else:
             self._delete_pending_row = row
             self._update_status(
-                f"  Press [d] again to confirm delete of row {row + 1}  |  any other key to cancel"
+                f"  Press [bold bright_cyan]d[/] again to confirm delete of row {row + 1}  │  any other key to cancel"
             )
             if self._delete_timer:
                 self._delete_timer.stop()
@@ -1236,7 +1361,7 @@ class ScannerApp(App):
 def main():
     global FREQUENCIES, CENTER_FREQ, _filter_taps, _in_window_idxs
     global active_channel_idx, _FFT_WINDOW, _spectrum_smooth
-    global ADSB_HOST, ADSB_PORT
+    global ADSB_HOST, ADSB_PORT, SDR_DEVICE, SCAN_NORMALIZE
 
     ap = argparse.ArgumentParser(
         description="Air Traffic Radio Scanner  (VHF AM + ADS-B)"
@@ -1253,10 +1378,20 @@ def main():
         "--adsb-port", type=int, default=ADSB_PORT, metavar="PORT",
         help=f"dump1090 SBS port (default: {ADSB_PORT})",
     )
+    ap.add_argument(
+        "--airband-device", type=int, default=SDR_DEVICE, metavar="INDEX",
+        help=f"RTL-SDR device index for VHF airband (default: {SDR_DEVICE})",
+    )
+    ap.add_argument(
+        "--no-normalize", action="store_true", default=False,
+        help="Disable rtl_fm noise-floor normalization in SCAN mode",
+    )
     args = ap.parse_args()
 
-    ADSB_HOST = args.adsb_host
-    ADSB_PORT = args.adsb_port
+    ADSB_HOST      = args.adsb_host
+    ADSB_PORT      = args.adsb_port
+    SDR_DEVICE     = args.airband_device
+    SCAN_NORMALIZE = not args.no_normalize
 
     _setup_logger()
 
